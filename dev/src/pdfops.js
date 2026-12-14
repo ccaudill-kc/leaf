@@ -211,3 +211,20 @@ export async function addOcrText(doc, pageIndex, words) {
   page.node.addContentStream(cs);
   return n;
 }
+
+/** Re-apply form values (pdf.js page extraction keeps fields but not typed-in values). */
+export async function applyFormValues(bytes, values) {
+  const doc = await PDFDocument.load(bytes, { updateMetadata: false });
+  const form = doc.getForm();
+  for (const { name, type, value, exportValue } of values) {
+    try {
+      const f = form.getFieldMaybe(name);
+      if (!f) continue;
+      if (type === 'text') f.setText(String(value ?? ''));
+      else if (type === 'checkbox') (value === true || (typeof value === 'string' && value !== 'Off')) ? f.check() : f.uncheck();
+      else if (type === 'radiobutton') { if (value === true && exportValue) f.select(String(exportValue)); }
+      else if (type === 'combobox' || type === 'listbox') f.select([].concat(value).map(String));
+    } catch { /* leave that field as-is */ }
+  }
+  try { return await doc.save(); } catch { return doc.save({ updateFieldAppearances: false }); }
+}

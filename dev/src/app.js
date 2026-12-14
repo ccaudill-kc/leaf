@@ -13,6 +13,8 @@ import { recognizeCanvas } from './ocr.js';
 
 const { AnnotationEditorType: ET, AnnotationEditorParamsType: PT, AnnotationMode } = pdfjsLib;
 const $ = (s) => document.querySelector(s);
+/** Page count honoring in-place moves/deletes (pdf.js PagesMapper). */
+const pageCount = () => state.pdfDoc?.pagesMapper?.pagesNumber || state.pdfDoc?.numPages || 0;
 // Running inside a sandboxed preview frame (e.g. a claude.ai artifact): no native pickers,
 // no new windows, no printing; saves go through the host's download prompt.
 const IN_FRAME = (() => { try { return window.top !== window; } catch { return true; } })();
@@ -71,8 +73,20 @@ const pdfViewer = new PDFViewer({
 });
 linkService.setViewer(pdfViewer);
 
+let editorUndoLock = false;
 eventBus.on('annotationeditoruimanager', ({ uiManager }) => {
   state.uiManager = uiManager;
+  // One undo timeline: mirror each pdf.js editor command into Leaf's history.
+  const add = uiManager.addCommands.bind(uiManager);
+  uiManager.addCommands = (params) => {
+    add(params);
+    if (editorUndoLock) return;
+    const top = state.history.at(-1);
+    const merges = params.overwriteIfSameType && !Number.isNaN(params.type ?? NaN) && top?.kind === 'editor' && top.type === params.type;
+    if (!merges) state.history.push({ kind: 'editor', type: params.type ?? NaN });
+    state.redo = [];
+    updateUndoButtons();
+  };
   applyToolParams();
 });
 // pdf.js asks the host app to switch modes (e.g. highlighting a selection from select mode)
@@ -161,6 +175,8 @@ async function loadBytes(bytes, { name, handle, keepView = false, fresh = true }
     }
   }
   doc.annotationStorage.onSetModified = () => setDirty(true);
+  state.history = state.history.filter((e) => e.kind !== 'editor');
+  state.redo = state.redo.filter((e) => e.kind !== 'editor');
   state.editing = { hasSomethingToUndo: false, hasSomethingToRedo: false };
 
   pdfViewer.setDocument(doc);
@@ -267,10 +283,46 @@ if ('launchQueue' in window) {
 // ---------------------------------------------------------------- saving
 async function currentBytes() {
   if (region?.pending && region.pending.kind !== 'crop') await region.commit();
-  const doc = state.pdfDoc;
   state.uiManager?.endCurrentEditing?.();
+  return docBytes();
+}
+
+/** The document as it stands now: annotations, form values, and in-place page moves/deletes. */
+async function docBytes() {
+  const doc = state.pdfDoc;
+  const m = doc.pagesMapper;
+  if (m?.hasBeenAltered()) {
+    // pdf.js writes the new page order (and remaps annotations + outline) but not form values.
+    // Start the extraction synchronously so it captures the order at this exact moment.
+    const { pageInfos, copyLevels } = m.getPageMappingForSaving();
+    const pending = doc.extractPages(pageInfos, copyLevels);
+    const formVals = await collectFormValues(doc);
+    const out = await pending;
+    return formVals.length ? ops.applyFormValues(out, formVals) : out;
+  }
   if (doc.annotationStorage.size > 0) return doc.saveDocument();
   return doc.getData();
+}
+
+async function collectFormValues(doc) {
+  const st = doc.annotationStorage;
+  const keys = [...st.serializable.map.keys()].filter((k) => /^\d+R\d*$/.test(k));
+  const out = [];
+  if (!keys.length) return out;
+  const want = new Set(keys);
+  for (let p = 1; p <= pageCount() && want.size; p++) {
+    for (const a of await (await doc.getPage(p)).getAnnotations()) {
+      if (!a.fieldName || !want.has(a.id)) continue;
+      want.delete(a.id);
+      const v = st.getRawValue(a.id)?.value;
+      if (v === undefined) continue;
+      const type = a.fieldType === 'Tx' ? 'text'
+        : a.fieldType === 'Btn' ? (a.checkBox ? 'checkbox' : a.radioButton ? 'radiobutton' : 'button')
+        : a.fieldType === 'Ch' ? 'combobox' : 'other';
+      out.push({ name: a.fieldName, type, value: v, exportValue: a.buttonValue ?? a.exportValue });
+    }
+  }
+  return out;
 }
 
 async function writeTo(handle, bytes) {
@@ -356,7 +408,7 @@ function setTitle() {
 }
 function updateSub() {
   if (!state.pdfDoc) { $('#docSub').textContent = ''; return; }
-  const n = state.pdfDoc.numPages;
+  const n = pageCount();
   const cur = pdfViewer.currentPageNumber;
   const z = Math.round((pdfViewer.currentScale || 1) * 100);
   $('#docSub').textContent = `Page ${cur} of ${n} · ${z}%`;
@@ -386,6 +438,8 @@ async function mutate(fn, msg) {
   try { result = await fn(doc); } catch (e) { console.error(e); toast('That edit failed.'); return; }
   if (result === false) return;
   const after = await doc.save();
+  // In-place move/delete steps are now baked into `before`; keep only snapshot steps.
+  state.history = state.history.filter((e) => e instanceof Uint8Array);
   state.history.push(before); if (state.history.length > 30) state.history.shift();
   state.redo = [];
   await loadBytes(after, { keepView: true, fresh: false });
@@ -393,19 +447,148 @@ async function mutate(fn, msg) {
   if (msg) toast(msg);
 }
 
+function editorStep(fn) {
+  editorUndoLock = true;
+  try { fn(); } finally { editorUndoLock = false; }
+}
 async function undoDoc() {
-  if (state.editing.hasSomethingToUndo && state.uiManager) { state.uiManager.undo(); return; }
-  if (!state.history.length) return;
-  state.redo.push(await currentBytes());
-  await loadBytes(state.history.pop(), { keepView: true, fresh: false });
+  const e = state.history.pop();
+  if (!e) { if (state.editing.hasSomethingToUndo) editorStep(() => state.uiManager?.undo()); return; }
+  if (e.kind === 'editor') {
+    editorStep(() => state.uiManager?.undo());
+    state.redo.push(e);
+  } else if (e.kind === 'order') {
+    finalizeDeletes();
+    applyOrder(e.before);
+    state.redo.push(e);
+  } else if (e.kind === 'delete') {
+    if (e.cancellable) {
+      e.cancellable = false;
+      state.pdfDoc.pagesMapper.cancelDelete();
+      pagesEdited('cancelDelete', e.pages);
+      state.redo.push(e);
+    } else {
+      const snap = await e.snapshot;
+      state.redo.push(await currentBytes());
+      await loadBytes(snap, { keepView: true, fresh: false });
+    }
+  } else {
+    state.redo.push(await currentBytes());
+    await loadBytes(e, { keepView: true, fresh: false });
+  }
   setDirty(true);
+  updateUndoButtons();
 }
 async function redoDoc() {
-  if (state.editing.hasSomethingToRedo && state.uiManager) { state.uiManager.redo(); return; }
-  if (!state.redo.length) return;
-  state.history.push(await currentBytes());
-  await loadBytes(state.redo.pop(), { keepView: true, fresh: false });
+  const e = state.redo.pop();
+  if (!e) { if (state.editing.hasSomethingToRedo) editorStep(() => state.uiManager?.redo()); return; }
+  if (e.kind === 'editor') { editorStep(() => state.uiManager?.redo()); state.history.push(e); }
+  else if (e.kind === 'order') { finalizeDeletes(); applyOrder(e.after); state.history.push(e); }
+  else if (e.kind === 'delete') { const r = state.redo; deletePagesInPlace(e.pages.map((n) => n - 1)); state.redo = r; }
+  else {
+    state.history.push(await currentBytes());
+    await loadBytes(e, { keepView: true, fresh: false });
+  }
   setDirty(true);
+  updateUndoButtons();
+}
+
+// ---------------------------------------------------------------- in-place page moves/deletes (no reload)
+const currentIds = () => {
+  const m = state.pdfDoc.pagesMapper.getMapping();
+  return m ? Array.from(m) : Array.from({ length: pageCount() }, (_, i) => i + 1);
+};
+function pagesEdited(type, pageNumbers) {
+  const evt = { source: pdfViewer, pagesMapper: state.pdfDoc.pagesMapper, type, pageNumbers, hasBeenCut: false };
+  pdfViewer.onPagesEdited(evt);
+  eventBus.dispatch('pagesedited', evt);
+  // pdf.js caches pages by position; re-point every loaded page at its new position.
+  pdfViewer._pages?.forEach((pv, i) => { if (pv.pdfPage) pv.pdfPage.pageNumber = i + 1; });
+  if (type === 'cleanSavedData') return;
+  remapAfterEdit(type);
+  updateSub();
+  setDirty(true);
+}
+/** Keep thumbnails (no re-render), selection and bookmarks in step with the new order. */
+function remapAfterEdit(type) {
+  const m = state.pdfDoc.pagesMapper;
+  const n = pageCount();
+  const prev = (i) => m.getPrevPageNumber(i + 1) - 1; // old index for new index i
+  if (type === 'cancelDelete') {
+    if (!$('#sidebar').hidden && state.sidebarMode === 'thumbs') renderThumbs();
+    return;
+  }
+  const oldBm = new Set(bookmarks());
+  const newBm = [], newSel = new Set();
+  for (let i = 0; i < n; i++) {
+    const o = prev(i);
+    if (oldBm.has(o + 1)) newBm.push(i + 1);
+    if (state.selected.has(o)) newSel.add(i);
+  }
+  localStorage.setItem(bmKey(), JSON.stringify(newBm));
+  state.selected = newSel;
+  const panel = $('#sbThumbs');
+  const old = [...panel.querySelectorAll('.thumb')];
+  if (!old.length) return;
+  const frag = document.createDocumentFragment();
+  for (let i = 0; i < n; i++) {
+    const t = old[prev(i)];
+    if (!t) continue;
+    t.dataset.index = i;
+    t.querySelector('.num').textContent = i + 1;
+    t.querySelector('.bm')?.remove();
+    if (newBm.includes(i + 1)) t.insertAdjacentHTML('beforeend', '<span class="bm" title="Bookmarked"></span>');
+    t.classList.toggle('selected', newSel.has(i));
+    frag.append(t);
+  }
+  panel.replaceChildren(frag);
+  markCurrentThumb(pdfViewer.currentPageNumber - 1, false);
+}
+function finalizeDeletes() {
+  let any = false;
+  for (const e of state.history) if (e.kind === 'delete' && e.cancellable) { e.cancellable = false; any = true; }
+  if (any) {
+    state.pdfDoc.pagesMapper.cleanSavedData();
+    pagesEdited('cleanSavedData', []);
+  }
+}
+/** Move pages (0-based indices) so they sit before page `index` (0-based, current numbering). */
+function movePagesInPlace(indices, index) {
+  finalizeDeletes();
+  const before = currentIds();
+  const pageNumbers = [...indices].sort((a, b) => a - b).map((i) => i + 1);
+  state.pdfDoc.pagesMapper.movePages(new Set(pageNumbers), pageNumbers, index);
+  pagesEdited('move', pageNumbers);
+  const after = currentIds();
+  if (after.every((v, k) => v === before[k])) return false;
+  state.history.push({ kind: 'order', before, after });
+  state.redo = [];
+  updateUndoButtons();
+  return true;
+}
+/** Re-order to an exact id list using single-page moves (each is instant). */
+function applyOrder(target) {
+  const m = state.pdfDoc.pagesMapper;
+  for (let i = 0; i < target.length; i++) {
+    const cur = currentIds();
+    if (cur[i] === target[i]) continue;
+    const j = cur.indexOf(target[i], i);
+    if (j < 0) continue;
+    m.movePages(new Set([j + 1]), [j + 1], i);
+    pagesEdited('move', [j + 1]);
+  }
+}
+function deletePagesInPlace(indices) {
+  finalizeDeletes();
+  const pageNumbers = [...indices].sort((a, b) => a - b).map((i) => i + 1);
+  // Snapshot for undo after later edits (taken now, without waiting, so it reflects this moment).
+  const snapshot = docBytes();
+  snapshot.catch(() => {});
+  state.pdfDoc.pagesMapper.deletePages(pageNumbers);
+  pagesEdited('delete', pageNumbers);
+  state.history.push({ kind: 'delete', pages: pageNumbers, cancellable: true, snapshot });
+  state.redo = [];
+  updateUndoButtons();
 }
 function updateUndoButtons() {
   $('#btnUndo').disabled = !(state.editing.hasSomethingToUndo || state.history.length);
@@ -425,10 +608,10 @@ async function rotate(delta) {
 async function deleteSelected() {
   const pages = [...state.selected];
   if (!pages.length) return;
-  if (pages.length >= state.pdfDoc.numPages) { toast('A PDF needs at least one page.'); return; }
-  await mutate((d) => ops.deletePages(d, pages), pages.length > 1 ? `Deleted ${pages.length} pages` : 'Page deleted');
+  if (pages.length >= pageCount()) { toast('A PDF needs at least one page.'); return; }
   state.selected.clear();
-  renderSidebar();
+  deletePagesInPlace(pages);
+  toast(pages.length > 1 ? `Deleted ${pages.length} pages · Ctrl+Z to undo` : 'Page deleted · Ctrl+Z to undo');
 }
 
 /** Insert one or more PDFs at a page index as a single undoable step. */
@@ -828,7 +1011,7 @@ function renderThumbs() {
   }, { root: panel, rootMargin: '300px 0px' });
 
   const frag = document.createDocumentFragment();
-  for (let i = 0; i < doc.numPages; i++) {
+  for (let i = 0; i < pageCount(); i++) {
     const t = document.createElement('div');
     t.className = 'thumb';
     t.draggable = true;
@@ -911,12 +1094,12 @@ thumbsPanel.addEventListener('keydown', (e) => {
   if ((e.key === 'Delete' || e.key === 'Backspace') && state.selected.size) { e.preventDefault(); deleteSelected(); }
   if (e.key === 'a' && e.ctrlKey) {
     e.preventDefault();
-    state.selected = new Set([...Array(state.pdfDoc.numPages).keys()]);
+    state.selected = new Set([...Array(pageCount()).keys()]);
     updateSelectionClasses();
   }
   if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
     e.preventDefault();
-    const n = Math.max(1, Math.min(state.pdfDoc.numPages, pdfViewer.currentPageNumber + (e.key === 'ArrowDown' ? 1 : -1)));
+    const n = Math.max(1, Math.min(pageCount(), pdfViewer.currentPageNumber + (e.key === 'ArrowDown' ? 1 : -1)));
     pdfViewer.currentPageNumber = n;
     state.selected = new Set([n - 1]); state.anchor = n - 1;
     updateSelectionClasses();
@@ -932,7 +1115,8 @@ thumbsPanel.addEventListener('dragstart', (e) => {
   dragFrom = [...state.selected].sort((a, b) => a - b);
   e.dataTransfer.effectAllowed = 'move';
   e.dataTransfer.setData('application/x-leaf-pages', dragFrom.join(','));
-  requestAnimationFrame(() => dragFrom.forEach((k) => $(`#sbThumbs .thumb[data-index="${k}"]`)?.classList.add('dragging')));
+  const dragging = dragFrom;
+  requestAnimationFrame(() => dragging.forEach((k) => $(`#sbThumbs .thumb[data-index="${k}"]`)?.classList.add('dragging')));
 });
 thumbsPanel.addEventListener('dragend', () => {
   dragFrom = null;
@@ -966,14 +1150,8 @@ thumbsPanel.addEventListener('drop', async (e) => {
   const pages = e.dataTransfer.getData('application/x-leaf-pages');
   if (pages) {
     const moving = pages.split(',').map(Number);
-    const n = state.pdfDoc.numPages;
-    const rest = [...Array(n).keys()].filter((k) => !moving.includes(k));
-    const insertAt = rest.filter((k) => k < d.index).length;
-    const order = [...rest.slice(0, insertAt), ...moving, ...rest.slice(insertAt)];
-    if (order.every((v, k) => v === k)) return;
-    await mutate((doc) => ops.reorderPages(doc, order));
-    state.selected = new Set(moving.map((_, k) => insertAt + k));
-    updateSelectionClasses();
+    state.selected = new Set(moving);
+    movePagesInPlace(moving, d.index);
     return;
   }
   endDrag();
@@ -1063,7 +1241,7 @@ async function renderNotes() {
   const doc = state.pdfDoc;
   const gen = ++thumbGen; // reuse as a cheap cancel token
   const out = [];
-  for (let p = 1; p <= doc.numPages; p++) {
+  for (let p = 1; p <= pageCount(); p++) {
     const page = await doc.getPage(p);
     const annots = (await page.getAnnotations()).filter((a) => NOTE_TYPES[a.subtype]);
     let text = null;
@@ -1374,7 +1552,7 @@ function showDropLine(t) {
   dropLine.style.top = `${y}px`;
   dropLine.style.left = `${t.left}px`;
   dropLine.style.width = `${t.width}px`;
-  const n = state.pdfDoc.numPages;
+  const n = pageCount();
   dropLine.firstChild.textContent = t.index === 0 ? 'Insert at beginning'
     : t.index >= n ? 'Insert at end' : `Insert after page ${t.index}`;
   dropLine.classList.add('show');
@@ -1503,7 +1681,7 @@ $$('dialog .seg[id]').forEach((seg) => seg.addEventListener('click', (e) => {
   seg.dispatchEvent(new Event('change'));
 }));
 function pageSet(which) {
-  if (which === 'all') return [...Array(state.pdfDoc.numPages).keys()];
+  if (which === 'all') return [...Array(pageCount()).keys()];
   if (which === 'selected' && state.selected.size) return [...state.selected].sort((a, b) => a - b);
   return [pdfViewer.currentPageNumber - 1];
 }
@@ -1537,7 +1715,7 @@ $('#exOk').onclick = async () => {
   for (const i of pages) {
     toast(`Exporting page ${i + 1}…`);
     const blob = await renderPageImage(i, dpi, mime);
-    const name = pages.length > 1 || state.pdfDoc.numPages > 1 ? `${base} - page ${i + 1}.${ext}` : `${base}.${ext}`;
+    const name = pages.length > 1 || pageCount() > 1 ? `${base} - page ${i + 1}.${ext}` : `${base}.${ext}`;
     if (dir) {
       const fh = await dir.getFileHandle(name, { create: true });
       await writeTo(fh, blob);
@@ -1695,7 +1873,7 @@ $('#ocrOk').onclick = async () => {
 
 // ---------------------------------------------------------------- read aloud
 async function* pageTexts(start) {
-  for (let p = start; p <= state.pdfDoc.numPages; p++) {
+  for (let p = start; p <= pageCount(); p++) {
     const tc = await (await state.pdfDoc.getPage(p)).getTextContent();
     let text = '';
     for (const it of tc.items) text += it.str + (it.hasEOL ? '\n' : '');
@@ -1738,9 +1916,7 @@ setInterval(async () => {
   if (region?.pending || state.uiManager?.isEditing) return;
   lastAutosaveAt = Date.now();
   try {
-    const doc = state.pdfDoc;
-    const bytes = doc.annotationStorage.size > 0 ? await doc.saveDocument() : await doc.getData();
-    await recordVersion(bytes, 'autosave');
+    await recordVersion(await docBytes(), 'autosave');
   } catch { /* best effort */ }
 }, 15000);
 
@@ -1815,4 +1991,4 @@ if ('serviceWorker' in navigator && location.protocol === 'https:' && !IN_FRAME)
   navigator.serviceWorker.register('./sw.js').catch(() => {});
 }
 // Expose for automated tests
-window.__leaf = { region, secure, versions, renderPageImage, toPdf, state, pdfViewer, eventBus, mutate, ops, loadBytes, save, setTool, currentBytes, markSelection, toggleSidebar, setSidebarMode };
+window.__leaf = { collectFormValues, docBytes, movePagesInPlace, region, secure, versions, renderPageImage, toPdf, state, pdfViewer, eventBus, mutate, ops, loadBytes, save, setTool, currentBytes, markSelection, toggleSidebar, setSidebarMode };

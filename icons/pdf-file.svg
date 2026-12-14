@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="lf" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#C6F36B"/><stop offset="1" stop-color="#7BD13A"/></linearGradient>
+    <linearGradient id="bd" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#1E9E5A"/><stop offset="1" stop-color="#0B5A36"/></linearGradient>
+    <filter id="sh" x="-20%" y="-20%" width="140%" height="140%"><feDropShadow dx="0" dy="4" stdDeviation="5" flood-color="#000" flood-opacity="0.22"/></filter>
+  </defs>
+  <g filter="url(#sh)">
+    <path d="M62 16 H162 L214 68 V228 a12 12 0 0 1 -12 12 H62 a12 12 0 0 1 -12 -12 V28 a12 12 0 0 1 12 -12 Z" fill="#FFFFFF"/>
+  </g>
+  <path d="M62 16 H162 L214 68 V228 a12 12 0 0 1 -12 12 H62 a12 12 0 0 1 -12 -12 V28 a12 12 0 0 1 12 -12 Z" fill="none" stroke="#D5DDD8" stroke-width="2"/>
+  <g stroke="#D6E2DA" stroke-width="9" stroke-linecap="round">
+    <line x1="76" y1="96" x2="188" y2="96"/><line x1="76" y1="120" x2="188" y2="120"/><line x1="76" y1="144" x2="150" y2="144"/>
+  </g>
+  <path d="M162 16 C 150 50, 168 78, 214 68 C 202 44, 186 24, 162 16 Z" fill="url(#lf)"/>
+  <path d="M168 22 C 180 38, 194 52, 208 66" stroke="#4E9A22" stroke-width="4" stroke-linecap="round" fill="none"/>
+  <rect x="64" y="170" width="128" height="52" rx="12" fill="url(#bd)"/>
+  <text x="128" y="207" text-anchor="middle" font-family="Segoe UI, DejaVu Sans, Arial, sans-serif" font-weight="700" font-size="34" fill="#fff" letter-spacing="2">PDF</text>
+</svg>
