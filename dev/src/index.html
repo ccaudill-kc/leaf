@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Leaf</title>
+  <meta name="claude:search" content="Leaf is a PDF reader and editor modeled on Apple Preview. Open a PDF to read it with a thumbnail sidebar, search, highlight, underline, draw, add text boxes and signatures, fill forms, and drag pages to reorder, rotate, delete or insert other PDFs. Clean light and dark interface with a unified toolbar.">
+  <meta name="theme-color" content="#f3f4f2" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#232624" media="(prefers-color-scheme: dark)">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icons/favicon-32.png" sizes="32x32">
+  <link rel="stylesheet" href="pdf_viewer.css">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body class="no-doc">
+  <!-- ===== Unified title bar / toolbar ===== -->
+  <header id="titlebar">
+    <div class="tb-group">
+      <button class="tb" id="btnSidebar" title="Show sidebar (Ctrl+Alt+S)" data-icon="sidebar"></button>
+      <div class="menu-wrap">
+        <button class="tb chevron" id="btnView" title="View options" data-icon="view"></button>
+        <div class="menu" id="menuView" role="menu">
+          <div class="menu-label">Sidebar</div>
+          <button data-sidebar="thumbs" class="check">Thumbnails</button>
+          <button data-sidebar="toc" class="check">Table of Contents</button>
+          <button data-sidebar="notes" class="check">Highlights &amp; Notes</button>
+          <button data-sidebar="bookmarks" class="check">Bookmarks</button>
+          <hr>
+          <div class="menu-label">Layout</div>
+          <button data-layout="continuous" class="check">Continuous Scroll</button>
+          <button data-layout="single" class="check">Single Page</button>
+          <button data-layout="two" class="check">Two Pages</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="tb-title">
+      <div id="docTitle">Leaf</div>
+      <div id="docSub"></div>
+    </div>
+
+    <div class="tb-group right">
+      <button class="tb" id="btnZoomOut" title="Zoom out (Ctrl+−)" data-icon="zoomOut"></button>
+      <button class="tb" id="btnZoomIn" title="Zoom in (Ctrl+=)" data-icon="zoomIn"></button>
+      <div class="menu-wrap">
+        <button class="tb chevron" id="btnFit" title="Zoom options" data-icon="fit"></button>
+        <div class="menu" id="menuZoom" role="menu">
+          <button data-zoom="1">Actual Size</button>
+          <button data-zoom="page-width">Zoom to Width</button>
+          <button data-zoom="page-fit">Zoom to Fit</button>
+        </div>
+      </div>
+      <span class="sep"></span>
+      <button class="tb" id="btnRotate" title="Rotate left (Ctrl+L)" data-icon="rotate"></button>
+      <button class="tb toggle" id="btnMarkup" title="Show Markup Toolbar (Ctrl+Shift+A)" data-icon="markup"></button>
+      <div class="menu-wrap">
+        <button class="tb chevron" id="btnMore" title="More" data-icon="more"></button>
+        <div class="menu" id="menuMore" role="menu">
+          <button data-act="undo">Undo<kbd>Ctrl+Z</kbd></button>
+          <button data-act="redo">Redo<kbd>Ctrl+Y</kbd></button>
+          <hr>
+          <button data-act="open">Open…<kbd>Ctrl+O</kbd></button>
+          <button data-act="save">Save<kbd>Ctrl+S</kbd></button>
+          <button data-act="saveAs">Save As…<kbd>Ctrl+Shift+S</kbd></button>
+          <hr>
+          <button data-act="insertFile">Insert Pages from File…</button>
+          <button data-act="extract">Export Selected Pages…</button>
+          <hr>
+          <button data-act="bookmark">Add Bookmark<kbd>Ctrl+D</kbd></button>
+          <button data-act="print">Print…<kbd>Ctrl+P</kbd></button>
+          <hr>
+          <button data-act="shortcuts">Keyboard Shortcuts</button>
+        </div>
+      </div>
+      <label class="search" title="Search (Ctrl+F)">
+        <span data-icon="search"></span>
+        <input id="search" type="search" placeholder="Search" autocomplete="off" spellcheck="false">
+        <span id="searchCount"></span>
+      </label>
+    </div>
+  </header>
+
+  <!-- ===== Markup toolbar (hidden until toggled) ===== -->
+  <div id="markupbar" hidden>
+    <div class="mk-group">
+      <button class="mk" data-tool="select" title="Text selection" data-icon="cursor"></button>
+      <button class="mk" data-tool="highlight" title="Highlight" data-icon="highlight"></button>
+      <button class="mk" data-tool="underline" title="Underline selected text" data-icon="underline"></button>
+      <button class="mk" data-tool="strike" title="Strikethrough selected text" data-icon="strike"></button>
+    </div>
+    <span class="sep"></span>
+    <div class="mk-group">
+      <button class="mk" data-tool="draw" title="Draw" data-icon="pen"></button>
+      <button class="mk" data-tool="text" title="Text box" data-icon="text"></button>
+      <button class="mk" data-tool="image" title="Insert image" data-icon="image"></button>
+      <div class="menu-wrap">
+        <button class="mk chevron" id="btnSign" title="Sign" data-icon="sign"></button>
+        <div class="menu" id="menuSign" role="menu"></div>
+      </div>
+    </div>
+    <span class="sep"></span>
+    <div class="mk-group">
+      <div class="menu-wrap">
+        <button class="mk swatch-btn chevron" id="btnColor" title="Color"><span class="swatch" id="curSwatch"></span></button>
+        <div class="menu swatches" id="menuColor" role="menu"></div>
+      </div>
+      <div class="menu-wrap">
+        <button class="mk chevron" id="btnStroke" title="Line thickness / text size" data-icon="stroke"></button>
+        <div class="menu" id="menuStroke" role="menu">
+          <div class="menu-label">Line</div>
+          <button data-stroke="1">Thin</button>
+          <button data-stroke="3">Medium</button>
+          <button data-stroke="6">Thick</button>
+          <hr>
+          <div class="menu-label">Text</div>
+          <button data-fsize="10">Small</button>
+          <button data-fsize="14">Regular</button>
+          <button data-fsize="22">Large</button>
+        </div>
+      </div>
+    </div>
+    <div class="mk-spacer"></div>
+    <button class="mk" id="btnUndo" title="Undo (Ctrl+Z)" data-icon="undo"></button>
+    <button class="mk" id="btnRedo" title="Redo (Ctrl+Y)" data-icon="redo"></button>
+  </div>
+
+  <main id="main">
+    <!-- ===== Sidebar ===== -->
+    <aside id="sidebar" hidden>
+      <div class="sb-panel" id="sbThumbs" tabindex="0"></div>
+      <div class="sb-panel" id="sbToc" hidden></div>
+      <div class="sb-panel" id="sbNotes" hidden></div>
+      <div class="sb-panel" id="sbBookmarks" hidden></div>
+      <div class="sb-resizer" id="sbResizer"></div>
+    </aside>
+
+    <!-- ===== Document ===== -->
+    <section id="docArea">
+      <div id="viewerContainer" tabindex="0">
+        <div id="viewer" class="pdfViewer"></div>
+      </div>
+
+      <div id="empty">
+        <img src="icons/logo.svg" alt="" width="96" height="96">
+        <h1>Open a PDF</h1>
+        <p>Drop a file here, or</p>
+        <button class="primary" id="btnOpenEmpty">Choose File…</button>
+        <p class="hint">Ctrl+O to open · Files never leave this computer</p>
+      </div>
+      <div id="dropOverlay"><div>Drop to open</div></div>
+    </section>
+  </main>
+
+  <!-- Floating bar on text selection -->
+  <div id="selbar" hidden>
+    <button data-sel="highlight" title="Highlight"><span data-icon="highlight"></span></button>
+    <button data-sel="underline" title="Underline"><span data-icon="underline"></span></button>
+    <button data-sel="strike" title="Strikethrough"><span data-icon="strike"></span></button>
+    <button data-sel="copy" title="Copy"><span data-icon="copy"></span></button>
+  </div>
+
+  <!-- Context menu for thumbnails -->
+  <div class="menu ctx" id="thumbMenu" role="menu">
+    <button data-pg="rotL">Rotate Left</button>
+    <button data-pg="rotR">Rotate Right</button>
+    <hr>
+    <button data-pg="insertBlank">Insert Blank Page After</button>
+    <button data-pg="insertFile">Insert Pages from File…</button>
+    <button data-pg="extract">Export Selected Pages…</button>
+    <hr>
+    <button data-pg="delete" class="danger">Delete</button>
+  </div>
+
+  <!-- Dialogs -->
+  <dialog id="dlgSign">
+    <h2>Create Signature</h2>
+    <p class="muted">Sign with your mouse, trackpad, or pen. You can also type it.</p>
+    <div class="seg">
+      <button data-sigmode="draw" class="on">Draw</button>
+      <button data-sigmode="type">Type</button>
+    </div>
+    <div id="sigDrawWrap"><canvas id="sigCanvas" width="1040" height="340"></canvas><div class="sigline"></div></div>
+    <div id="sigTypeWrap" hidden><input id="sigTyped" placeholder="Your name" autocomplete="name"></div>
+    <div class="dlg-actions">
+      <button id="sigClear">Clear</button>
+      <span class="grow"></span>
+      <button id="sigCancel">Cancel</button>
+      <button class="primary" id="sigDone">Done</button>
+    </div>
+  </dialog>
+
+  <dialog id="dlgPassword">
+    <h2>Password Required</h2>
+    <p class="muted" id="pwMsg">This PDF is protected. Enter the password to open it.</p>
+    <input id="pwInput" type="password" autocomplete="off">
+    <div class="dlg-actions"><span class="grow"></span><button id="pwCancel">Cancel</button><button class="primary" id="pwOk">Open</button></div>
+  </dialog>
+
+  <dialog id="dlgConfirm">
+    <h2 id="cfTitle"></h2>
+    <p class="muted" id="cfMsg"></p>
+    <div class="dlg-actions"><span class="grow"></span><button id="cfCancel">Cancel</button><button class="primary" id="cfOk">OK</button></div>
+  </dialog>
+
+  <dialog id="dlgShortcuts">
+    <h2>Keyboard Shortcuts</h2>
+    <table class="keys">
+      <tr><td>Open / Save / Save As</td><td>Ctrl+O · Ctrl+S · Ctrl+Shift+S</td></tr>
+      <tr><td>Search</td><td>Ctrl+F, then Enter / Shift+Enter</td></tr>
+      <tr><td>Zoom in / out / actual size</td><td>Ctrl+= · Ctrl+− · Ctrl+0</td></tr>
+      <tr><td>Markup toolbar</td><td>Ctrl+Shift+A</td></tr>
+      <tr><td>Highlight / Underline / Strikethrough selection</td><td>Ctrl+Shift+H · U · X</td></tr>
+      <tr><td>Toggle sidebar</td><td>Ctrl+Alt+S</td></tr>
+      <tr><td>Rotate left / right</td><td>Ctrl+L · Ctrl+R</td></tr>
+      <tr><td>Bookmark page</td><td>Ctrl+D</td></tr>
+      <tr><td>Undo / Redo</td><td>Ctrl+Z · Ctrl+Y</td></tr>
+      <tr><td>Delete selected pages (sidebar)</td><td>Delete</td></tr>
+      <tr><td>Print</td><td>Ctrl+P</td></tr>
+    </table>
+    <div class="dlg-actions"><span class="grow"></span><button class="primary" onclick="this.closest('dialog').close()">Done</button></div>
+  </dialog>
+
+  <div id="toast" role="status" aria-live="polite"></div>
+  <input type="file" id="filePick" accept="application/pdf,.pdf" hidden>
+  <input type="file" id="fileInsert" accept="application/pdf,.pdf" hidden>
+  <script type="module" src="app.js"></script>
+</body>
+</html>
