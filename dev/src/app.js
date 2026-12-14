@@ -5,6 +5,11 @@ import {
 import * as ops from './pdfops.js';
 import { hydrateIcons } from './icons.js';
 import { idbGet, idbSet, idbDel } from './store.js';
+import { createRegionTools } from './regiontools.js';
+import * as secure from './secure.js';
+import * as speech from './speech.js';
+import * as versions from './versions.js';
+import { recognizeCanvas } from './ocr.js';
 
 const { AnnotationEditorType: ET, AnnotationEditorParamsType: PT, AnnotationMode } = pdfjsLib;
 const $ = (s) => document.querySelector(s);
@@ -28,12 +33,16 @@ const state = {
   editing: { hasSomethingToUndo: false, hasSomethingToRedo: false },
   uiManager: null,
   tool: 'select',
-  colors: Object.assign({ highlight: '#FFD60A', underline: '#0A84FF', strike: '#E5484D', draw: '#1D1F1E', text: '#1D1F1E' }, JSON.parse(localStorage.getItem('leaf:colors') || '{}')),
+  colors: Object.assign({ highlight: '#FFD60A', underline: '#0A84FF', strike: '#E5484D', draw: '#1D1F1E', text: '#1D1F1E', shape: '#E5484D' }, JSON.parse(localStorage.getItem('leaf:colors') || '{}')),
   selected: new Set(),  // selected page indices (sidebar)
   anchor: null,
   sidebarMode: localStorage.getItem('leaf:sidebar') || 'thumbs',
   layout: localStorage.getItem('leaf:layout') || 'continuous',
   password: null,
+  security: null,       // { user, owner, perms } applied on save; null = unprotected
+  shapeKind: localStorage.getItem('leaf:shape') || 'rect',
+  stroke: Number(localStorage.getItem('leaf:stroke') || 2),
+  session: Math.random().toString(36).slice(2),
 };
 
 const COLORS = [
@@ -138,6 +147,18 @@ async function loadBytes(bytes, { name, handle, keepView = false, fresh = true }
     state.docKey = doc.fingerprints?.[0] || state.name;
     state.history = []; state.redo = [];
     state.selected.clear();
+    state.security = null;
+    if (secure.isEncrypted(bytes)) {
+      const rawPerms = await doc.getPermissions().catch(() => null);
+      const perms = rawPerms ? Array.from(rawPerms) : null;
+      const F = pdfjsLib.PermissionFlag;
+      const has = (f) => !perms || perms.includes(f);
+      const restricted = perms && !(has(F.PRINT) && has(F.COPY) && has(F.MODIFY_ANNOTATIONS) && (has(F.ASSEMBLE) || has(F.MODIFY_CONTENTS)));
+      state.security = {
+        user: state.password || '', owner: null, inherited: true,
+        perms: restricted ? { print: has(F.PRINT), copy: has(F.COPY), edit: has(F.ASSEMBLE) || has(F.MODIFY_CONTENTS), annotate: has(F.MODIFY_ANNOTATIONS) } : null,
+      };
+    }
   }
   doc.annotationStorage.onSetModified = () => setDirty(true);
   state.editing = { hasSomethingToUndo: false, hasSomethingToRedo: false };
@@ -158,6 +179,7 @@ async function loadBytes(bytes, { name, handle, keepView = false, fresh = true }
 
   setTitle();
   updateSub();
+  if (fresh) recordVersion(bytes, 'opened').then(() => checkRecovery());
   setTool(state.tool === 'sign' || state.tool === 'image' ? 'select' : state.tool, true);
   if (!$('#sidebar').hidden) renderSidebar();
   updateUndoButtons();
@@ -244,6 +266,7 @@ if ('launchQueue' in window) {
 
 // ---------------------------------------------------------------- saving
 async function currentBytes() {
+  if (region?.pending && region.pending.kind !== 'crop') await region.commit();
   const doc = state.pdfDoc;
   state.uiManager?.endCurrentEditing?.();
   if (doc.annotationStorage.size > 0) return doc.saveDocument();
@@ -259,7 +282,10 @@ async function writeTo(handle, bytes) {
 async function save({ as = false } = {}) {
   if (!state.pdfDoc) return;
   let bytes;
-  try { bytes = await currentBytes(); } catch (e) {
+  try {
+    bytes = await currentBytes();
+    if (state.security || secure.isEncrypted(bytes)) bytes = await secure.finalize(bytes, state.security, state.password || '');
+  } catch (e) {
     console.error(e); toast('Couldn’t prepare the file for saving.'); return;
   }
   try {
@@ -285,18 +311,19 @@ async function save({ as = false } = {}) {
   }
   state.pdfDoc.annotationStorage.resetModified();
   setDirty(false);
-  toast('Saved');
+  recordVersion(bytes, 'saved');
+  toast(state.security?.user ? 'Saved with password' : 'Saved');
 }
 
-async function download(bytes, name) {
+async function download(bytes, name, type = 'application/pdf') {
   try {
     const dl = await window.claude?.use?.('downloads');
     if (dl) {
-      try { await dl.save({ filename: name, data: new Blob([bytes], { type: 'application/pdf' }) }); return true; }
+      try { await dl.save({ filename: name, data: new Blob([bytes], { type }) }); return true; }
       catch (e) { if (e?.code !== 'declined') toast('Couldn’t save the file here.'); return false; }
     }
   } catch { /* not in a Claude frame */ }
-  const url = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }));
+  const url = URL.createObjectURL(new Blob([bytes], { type }));
   const a = Object.assign(document.createElement('a'), { href: url, download: name });
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 4000);
@@ -336,16 +363,22 @@ function updateSub() {
 }
 
 // ---------------------------------------------------------------- structural edits (pdf-lib)
+/** pdf-lib can't edit encrypted files; decrypt in memory (protection is re-applied on save). */
+async function editableBytes(bytes) {
+  if (!secure.isEncrypted(bytes)) return bytes;
+  return secure.decrypt(bytes, state.password || '');
+}
+
 async function mutate(fn, msg) {
   if (!state.pdfDoc) return;
   let before, doc;
   try {
     before = await currentBytes();
-    doc = await ops.loadForEdit(before);
+    doc = await ops.loadForEdit(await editableBytes(before));
   } catch (e) {
     console.error(e);
-    toast(e?.constructor?.name === 'EncryptedPDFError'
-      ? 'This PDF is encrypted, so page edits aren’t available yet.'
+    toast(secure.isEncrypted(before || new Uint8Array())
+      ? 'Couldn’t unlock this PDF for editing.'
       : 'Couldn’t edit this PDF.');
     return;
   }
@@ -425,7 +458,7 @@ $('#fileInsert').addEventListener('change', (e) => {
 
 async function extractSelected() {
   const pages = state.selected.size ? [...state.selected] : [pdfViewer.currentPageNumber - 1];
-  const bytes = await ops.extractPages(await currentBytes(), pages);
+  const bytes = await ops.extractPages(await editableBytes(await currentBytes()), pages);
   const base = state.name.replace(/\.pdf$/i, '');
   const sorted = pages.sort((a, b) => a - b).map((i) => i + 1);
   const label = sorted.length === 1 ? `page ${sorted[0]}` : `pages ${sorted[0]}-${sorted.at(-1)}`;
@@ -436,6 +469,7 @@ async function extractSelected() {
 const TOOL_MODE = {
   select: ET.NONE, highlight: ET.HIGHLIGHT, underline: ET.NONE, strike: ET.NONE,
   draw: ET.INK, text: ET.FREETEXT, image: ET.STAMP, sign: ET.STAMP,
+  shape: ET.NONE, crop: ET.NONE,
 };
 
 function syncToolButtons(tool) {
@@ -450,7 +484,9 @@ function syncToolButtons(tool) {
 
 async function setTool(tool, silent = false) {
   if (!state.pdfDoc) return;
+  if (region?.pending) { if (region.pending.kind === 'crop') region.cancel(); else await region.commit(); }
   syncToolButtons(tool);
+  if (!silent && tool === 'crop') toast('Drag a rectangle, then click Crop');
   const mode = TOOL_MODE[tool];
   if (pdfViewer.annotationEditorMode !== mode) {
     // The switch is async (pages re-render their editor layers); wait for it to land.
@@ -469,7 +505,7 @@ async function setTool(tool, silent = false) {
 }
 
 // Each tool remembers its own color, like Preview (yellow highlights, black pen).
-const COLOR_TOOL = { select: 'highlight', highlight: 'highlight', underline: 'underline', strike: 'strike', draw: 'draw', text: 'text', image: 'draw', sign: 'draw' };
+const COLOR_TOOL = { select: 'highlight', highlight: 'highlight', underline: 'underline', strike: 'strike', draw: 'draw', text: 'text', image: 'draw', sign: 'draw', shape: 'shape', crop: 'shape' };
 function toolColor(tool = state.tool) { return state.colors[COLOR_TOOL[tool] || 'highlight']; }
 
 function applyToolParams() {
@@ -493,6 +529,7 @@ function setColor(c) {
   } else applyToolParams();
   $('#curSwatch').style.background = c;
   $$('#menuColor button').forEach((b) => b.classList.toggle('on', b.dataset.color === c));
+  if (region?.pending && key === 'shape') region.restyle(c);
 }
 
 function hexToRgb01(h) {
@@ -969,6 +1006,7 @@ thumbMenu.addEventListener('click', (e) => {
     case 'insertFile': pickInsertFile(last + 1); break;
     case 'extract': extractSelected(); break;
     case 'delete': deleteSelected(); break;
+    case 'resetCrop': mutate((d) => ops.cropPages(d, sel, null), 'Crop removed'); break;
   }
 });
 
@@ -1203,13 +1241,23 @@ $('#menuMore').onclick = (e) => {
     bookmark: toggleBookmark,
     print: printDoc,
     shortcuts: () => $('#dlgShortcuts').showModal(),
+    exportImage: openExportDialog,
+    ocr: openOcrDialog,
+    encrypt: openEncryptDialog,
+    versions: openVersions,
+    speak: toggleSpeaking,
   })[b.dataset.act]?.();
 };
 $('#menuStroke').onclick = (e) => {
   const b = e.target.closest('button'); if (!b) return;
   closeMenus();
   const ui = state.uiManager; if (!ui) return;
-  if (b.dataset.stroke) ui.updateParams(PT.INK_THICKNESS, Number(b.dataset.stroke));
+  if (b.dataset.stroke) {
+    ui.updateParams(PT.INK_THICKNESS, Number(b.dataset.stroke));
+    state.stroke = Number(b.dataset.stroke);
+    localStorage.setItem('leaf:stroke', state.stroke);
+    region?.restyle(null, strokePx());
+  }
   if (b.dataset.fsize) ui.updateParams(PT.FREETEXT_SIZE, Number(b.dataset.fsize));
 };
 function syncSwatch() {
@@ -1388,13 +1436,375 @@ document.addEventListener('keydown', (e) => {
   if (ctrl && e.shiftKey && k === 'u') { e.preventDefault(); markSelection('Underline'); return; }
   if (ctrl && e.shiftKey && k === 'x') { e.preventDefault(); markSelection('StrikeOut'); return; }
   if (ctrl && k === 'd') { e.preventDefault(); toggleBookmark(); return; }
+  if (ctrl && e.shiftKey && e.code === 'Space') { e.preventDefault(); toggleSpeaking(); return; }
   if (ctrl && k === 'l' && !inField) { e.preventDefault(); rotate(-90); return; }
   if (ctrl && k === 'r' && !inField) { e.preventDefault(); rotate(90); return; }
   if (inField) return;
   if (ctrl && k === 'z' && !e.shiftKey) { e.preventDefault(); e.stopPropagation(); undoDoc(); return; }
   if (ctrl && (k === 'y' || (k === 'z' && e.shiftKey))) { e.preventDefault(); e.stopPropagation(); redoDoc(); return; }
+  if (region?.pending && (e.key === 'Enter' || e.key === 'Escape')) {
+    e.preventDefault();
+    if (region.pending.kind === 'crop' && e.key === 'Escape') region.cancel(); else if (region.pending.kind !== 'crop') region.commit();
+    return;
+  }
+  if (region?.pending && (e.key === 'Delete' || e.key === 'Backspace') && region.pending.kind !== 'crop') { e.preventDefault(); region.remove(); return; }
   if (e.key === 'Escape' && state.tool !== 'select') { setTool('select', true); }
 }, true);
+
+// ================================================================ PHASE 2
+
+// ---------------------------------------------------------------- shapes & crop
+function strokePx() {
+  return state.stroke * (pdfViewer.currentScale || 1) * (96 / 72);
+}
+/** normalized page-div point -> PDF user space */
+function toPdf(pageIndex, [nx, ny]) {
+  const vp = pdfViewer.getPageView(pageIndex).viewport;
+  return vp.convertToPdfPoint(nx * vp.width, ny * vp.height);
+}
+var region = createRegionTools({
+  container, eventBus,
+  getTool: () => state.tool,
+  getShapeKind: () => state.shapeKind,
+  getColor: () => state.colors.shape,
+  getStrokePx: strokePx,
+  onCommitShape: async (page, shape, color) => {
+    const pdfShape = { kind: shape.kind, a: toPdf(page, shape.a), b: toPdf(page, shape.b) };
+    await mutate((d) => ops.addShape(d, page, pdfShape, hexToRgb01(color), state.stroke));
+  },
+  onCrop: async (page, [x0, y0, x1, y1]) => {
+    const a = toPdf(page, [x0, y0]), b = toPdf(page, [x1, y1]);
+    const rect = [a[0], a[1], b[0], b[1]];
+    const pages = state.selected.has(page) && state.selected.size > 1 && !$('#sidebar').hidden ? [...state.selected] : [page];
+    await mutate((d) => ops.cropPages(d, pages, rect), pages.length > 1 ? `Cropped ${pages.length} pages` : 'Page cropped');
+    setTool('select', true);
+  },
+});
+
+function syncShapeMenu() {
+  $$('#menuShapes [data-shape]').forEach((b) => b.classList.toggle('on', b.dataset.shape === state.shapeKind));
+}
+$('#btnShapes').onclick = (e) => { syncShapeMenu(); toggleMenu(e.currentTarget, $('#menuShapes')); };
+$('#menuShapes').onclick = (e) => {
+  const b = e.target.closest('[data-shape]'); if (!b) return;
+  closeMenus();
+  state.shapeKind = b.dataset.shape;
+  localStorage.setItem('leaf:shape', state.shapeKind);
+  setTool('shape', true);
+};
+const _syncTool = syncToolButtons;
+syncToolButtons = (tool) => { _syncTool(tool); $('#btnShapes').classList.toggle('on', tool === 'shape'); };
+
+// ---------------------------------------------------------------- segmented controls
+function segValue(id) { return $(`#${id} .on`)?.dataset.v; }
+$$('dialog .seg[id]').forEach((seg) => seg.addEventListener('click', (e) => {
+  const b = e.target.closest('button'); if (!b) return;
+  seg.querySelectorAll('button').forEach((x) => x.classList.toggle('on', x === b));
+  seg.dispatchEvent(new Event('change'));
+}));
+function pageSet(which) {
+  if (which === 'all') return [...Array(state.pdfDoc.numPages).keys()];
+  if (which === 'selected' && state.selected.size) return [...state.selected].sort((a, b) => a - b);
+  return [pdfViewer.currentPageNumber - 1];
+}
+
+// ---------------------------------------------------------------- export as image
+function openExportDialog() {
+  if (!state.pdfDoc) return;
+  const hasSel = state.selected.size > 0;
+  $('#exPages [data-v="selected"]').disabled = !hasSel;
+  updateExportNote();
+  $('#dlgExport').showModal();
+}
+function updateExportNote() {
+  const n = pageSet(segValue('exPages')).length;
+  $('#exNote').textContent = n > 1
+    ? (CAN_PICK ? `${n} pages — you'll choose a folder and each page is saved as its own file.` : `${n} pages — each page downloads as its own file.`)
+    : '';
+}
+$('#exPages').addEventListener('change', updateExportNote);
+$('#exCancel').onclick = () => $('#dlgExport').close();
+$('#exOk').onclick = async () => {
+  const fmt = segValue('exFormat'), dpi = Number(segValue('exDpi')), pages = pageSet(segValue('exPages'));
+  $('#dlgExport').close();
+  const ext = fmt === 'jpeg' ? 'jpg' : 'png', mime = `image/${fmt}`;
+  const base = state.name.replace(/\.pdf$/i, '');
+  let dir = null;
+  if (pages.length > 1 && CAN_PICK && 'showDirectoryPicker' in window) {
+    try { dir = await window.showDirectoryPicker({ mode: 'readwrite' }); } catch (e) { if (e.name === 'AbortError') return; }
+  }
+  let done = 0;
+  for (const i of pages) {
+    toast(`Exporting page ${i + 1}…`);
+    const blob = await renderPageImage(i, dpi, mime);
+    const name = pages.length > 1 || state.pdfDoc.numPages > 1 ? `${base} - page ${i + 1}.${ext}` : `${base}.${ext}`;
+    if (dir) {
+      const fh = await dir.getFileHandle(name, { create: true });
+      await writeTo(fh, blob);
+    } else if (pages.length === 1 && CAN_PICK) {
+      try {
+        const h = await window.showSaveFilePicker({ suggestedName: name, types: [{ description: fmt.toUpperCase(), accept: { [mime]: [`.${ext}`] } }] });
+        await writeTo(h, blob);
+      } catch (e) { if (e.name === 'AbortError') return; throw e; }
+    } else if (!(await download(blob, name, mime))) return;
+    done++;
+  }
+  toast(done > 1 ? `Exported ${done} images` : 'Exported image');
+};
+async function renderPageImage(i, dpi, mime) {
+  const page = await state.pdfDoc.getPage(i + 1);
+  const vp = page.getViewport({ scale: dpi / 72 });
+  const c = document.createElement('canvas');
+  c.width = Math.round(vp.width); c.height = Math.round(vp.height);
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);
+  await page.render({ canvasContext: ctx, canvas: c, viewport: vp, intent: 'print', annotationMode: AnnotationMode.ENABLE_STORAGE, background: '#ffffff' }).promise;
+  return new Promise((r) => c.toBlob(r, mime, 0.92));
+}
+
+// ---------------------------------------------------------------- password & permissions
+function openEncryptDialog() {
+  if (!state.pdfDoc) return;
+  const sec = state.security;
+  $('#encOpen').checked = !!sec?.user;
+  $('#encPerms').checked = !!sec?.perms;
+  $('#encUser').value = $('#encUser2').value = sec?.user || '';
+  $('#encOwner').value = $('#encOwner2').value = sec?.owner || '';
+  const p = sec?.perms || {};
+  $('#pPrint').checked = p.print !== false; $('#pCopy').checked = p.copy !== false;
+  $('#pEdit').checked = p.edit !== false; $('#pAnnot').checked = p.annotate !== false;
+  $('#encStatus').textContent = sec
+    ? (sec.inherited ? 'This document is protected. Changes here apply when you save.' : 'Protection will be applied when you save.')
+    : 'Protection is applied when you save. Anyone opening the file will need the password.';
+  $('#encRemove').hidden = !sec;
+  $('#encErr').textContent = '';
+  syncEncFields();
+  $('#dlgEncrypt').showModal();
+}
+function syncEncFields() {
+  $('#encOpenFields').classList.toggle('off', !$('#encOpen').checked);
+  $('#encPermFields').classList.toggle('off', !$('#encPerms').checked);
+}
+$('#encOpen').onchange = syncEncFields;
+$('#encPerms').onchange = syncEncFields;
+$('#encCancel').onclick = () => $('#dlgEncrypt').close();
+$('#encRemove').onclick = () => {
+  state.security = null;
+  setDirty(true);
+  $('#dlgEncrypt').close();
+  toast('Protection will be removed when you save');
+  updateSub();
+};
+$('#encOk').onclick = () => {
+  const err = (m) => { $('#encErr').textContent = m; };
+  const open = $('#encOpen').checked, perms = $('#encPerms').checked;
+  if (!open && !perms) { $('#encRemove').click(); return; }
+  const user = $('#encUser').value, owner = $('#encOwner').value;
+  if (open) {
+    if (!user) return err('Enter a password to open the document.');
+    if (user !== $('#encUser2').value) return err('The open passwords don’t match.');
+  }
+  if (perms) {
+    if (!owner) return err('Enter a permissions password.');
+    if (owner !== $('#encOwner2').value) return err('The permissions passwords don’t match.');
+    if (open && owner === user) return err('Use a different password for permissions than for opening.');
+  }
+  state.security = {
+    user: open ? user : '',
+    owner: perms ? owner : null,
+    perms: perms ? { print: $('#pPrint').checked, copy: $('#pCopy').checked, edit: $('#pEdit').checked, annotate: $('#pAnnot').checked } : null,
+  };
+  setDirty(true);
+  $('#dlgEncrypt').close();
+  toast('Protection will be applied when you save');
+  updateSub();
+};
+const _updateSub = updateSub;
+updateSub = () => {
+  _updateSub();
+  if (state.pdfDoc && state.security) $('#docSub').textContent += state.security.user ? ' · Password protected' : ' · Restricted';
+};
+
+// ---------------------------------------------------------------- OCR
+let ocrCancel = false, ocrRunning = false;
+function openOcrDialog() {
+  if (!state.pdfDoc) return;
+  $('#ocrPages [data-v="selected"]').disabled = !state.selected.size;
+  $('#ocrProgress').hidden = true;
+  $('#ocrOk').disabled = false;
+  $('#dlgOcr').showModal();
+}
+$('#ocrCancel').onclick = () => { if (ocrRunning) ocrCancel = true; else $('#dlgOcr').close(); };
+$('#dlgOcr').addEventListener('cancel', (e) => { if (ocrRunning) { e.preventDefault(); ocrCancel = true; } });
+$('#ocrOk').onclick = async () => {
+  const pages = pageSet(segValue('ocrPages'));
+  const skip = $('#ocrSkip').checked;
+  ocrCancel = false; ocrRunning = true;
+  $('#ocrOk').disabled = true;
+  $('#ocrProgress').hidden = false;
+  const bar = $('#ocrBar'), msg = $('#ocrMsg');
+  const results = new Map();
+  try {
+    let k = 0;
+    for (const i of pages) {
+      if (ocrCancel) break;
+      k++;
+      const page = await state.pdfDoc.getPage(i + 1);
+      if (skip) {
+        const tc = await page.getTextContent();
+        if (tc.items.map((t) => t.str).join('').replace(/\s/g, '').length > 20) { bar.style.width = `${(k / pages.length) * 100}%`; continue; }
+      }
+      msg.textContent = `Reading page ${i + 1} (${k} of ${pages.length})…`;
+      const base = page.getViewport({ scale: 1, rotation: 0 });
+      const scale = Math.min(300 / 72, 3400 / Math.max(base.width, base.height));
+      const vp = page.getViewport({ scale, rotation: 0 });
+      const c = document.createElement('canvas');
+      c.width = Math.round(vp.width); c.height = Math.round(vp.height);
+      const ctx = c.getContext('2d');
+      ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);
+      await page.render({ canvasContext: ctx, canvas: c, viewport: vp, intent: 'print' }).promise;
+      const words = await recognizeCanvas(c, (m) => {
+        if (m.status === 'recognizing text') bar.style.width = `${((k - 1 + m.progress) / pages.length) * 100}%`;
+        else if (/loading|initializ/i.test(m.status)) msg.textContent = 'Loading the text-recognition engine (first time only)…';
+      });
+      const pdfWords = words.map((w) => {
+        const [ax, ay] = vp.convertToPdfPoint(w.x0, w.y1);
+        const [bx, by] = vp.convertToPdfPoint(w.x1, w.y0);
+        return { text: w.text, x0: Math.min(ax, bx), x1: Math.max(ax, bx), y0: Math.min(ay, by), y1: Math.max(ay, by) };
+      });
+      results.set(i, pdfWords);
+      bar.style.width = `${(k / pages.length) * 100}%`;
+    }
+    const total = [...results.values()].reduce((n, w) => n + w.length, 0);
+    if (total) {
+      msg.textContent = 'Adding text to the document…';
+      await mutate(async (d) => { for (const [i, w] of results) await ops.addOcrText(d, i, w); });
+    }
+    $('#dlgOcr').close();
+    toast(ocrCancel ? 'Text recognition stopped'
+      : total ? `Recognized ${total} words on ${results.size} page${results.size === 1 ? '' : 's'}`
+      : 'No new text found (pages may already have text)');
+  } catch (e) {
+    console.error(e);
+    msg.textContent = 'Text recognition failed. Check your connection the first time it loads, then try again.';
+  } finally {
+    ocrRunning = false;
+    $('#ocrOk').disabled = false;
+  }
+};
+
+// ---------------------------------------------------------------- read aloud
+async function* pageTexts(start) {
+  for (let p = start; p <= state.pdfDoc.numPages; p++) {
+    const tc = await (await state.pdfDoc.getPage(p)).getTextContent();
+    let text = '';
+    for (const it of tc.items) text += it.str + (it.hasEOL ? '\n' : '');
+    yield { pageNumber: p, text };
+  }
+}
+async function toggleSpeaking() {
+  if (!state.pdfDoc) return;
+  if (speech.isSpeaking()) { speech.stopSpeaking(); return; }
+  const sel = document.getSelection()?.toString().trim();
+  const source = sel
+    ? (async function* () { yield { pageNumber: pdfViewer.currentPageNumber, text: sel }; })()
+    : pageTexts(pdfViewer.currentPageNumber);
+  $('#speakbar').hidden = false;
+  $('#miSpeak').firstChild.textContent = 'Stop Speaking';
+  try {
+    await speech.speak(source, {
+      onPage: (p) => {
+        $('#speakMsg').textContent = sel ? 'Speaking selection' : `Speaking page ${p}`;
+        if (!sel && pdfViewer.currentPageNumber !== p) pdfViewer.currentPageNumber = p;
+      },
+      onEnd: () => { $('#speakbar').hidden = true; $('#miSpeak').firstChild.textContent = 'Start Speaking'; },
+    });
+  } catch {
+    $('#speakbar').hidden = true;
+    toast('Speech isn’t available in this browser.');
+  }
+}
+$('#speakStop').onclick = () => speech.stopSpeaking();
+
+// ---------------------------------------------------------------- version history
+async function recordVersion(bytes, kind) {
+  try { await versions.addVersion(state.name, bytes, kind, state.session); } catch (e) { console.warn('version', e); }
+}
+// Autosave a recovery copy every minute while there are unsaved changes.
+let lastAutosaveAt = 0;
+setInterval(async () => {
+  if (!state.pdfDoc || !state.dirty || document.hidden) return;
+  if (Date.now() - lastAutosaveAt < 55000) return;
+  if (region?.pending || state.uiManager?.isEditing) return;
+  lastAutosaveAt = Date.now();
+  try {
+    const doc = state.pdfDoc;
+    const bytes = doc.annotationStorage.size > 0 ? await doc.saveDocument() : await doc.getData();
+    await recordVersion(bytes, 'autosave');
+  } catch { /* best effort */ }
+}, 15000);
+
+async function checkRecovery() {
+  const list = await versions.listVersions(state.name).catch(() => []);
+  const latest = list[0];
+  // An autosave from another (closed) session newer than the last save/open = unsaved work was lost.
+  const lastFile = list.find((v) => v.kind !== 'autosave');
+  const auto = list.find((v) => v.kind === 'autosave' && v.session !== state.session);
+  if (!auto || (lastFile && auto.t < lastFile.t && lastFile.session !== state.session)) return;
+  if (latest !== auto && list.indexOf(auto) > 1) return;
+  showNotice(`Unsaved changes from ${fmtWhen(auto.t)} were found.`, 'Restore', () => restoreVersion(auto));
+}
+
+function fmtWhen(t) {
+  const d = new Date(t), now = new Date();
+  const time = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  if (d.toDateString() === now.toDateString()) return `Today ${time}`;
+  const y = new Date(now); y.setDate(now.getDate() - 1);
+  if (d.toDateString() === y.toDateString()) return `Yesterday ${time}`;
+  return `${d.toLocaleDateString([], { month: 'short', day: 'numeric' })} ${time}`;
+}
+const KIND_LABEL = { opened: 'Opened', saved: 'Saved', autosave: 'Unsaved changes (autosaved)' };
+async function openVersions() {
+  if (!state.pdfDoc) return;
+  const list = await versions.listVersions(state.name);
+  const box = $('#verList');
+  box.innerHTML = '';
+  if (!list.length) box.innerHTML = '<div class="sb-empty">No earlier versions yet. Versions are kept each time you open or save.</div>';
+  for (const v of list) {
+    const row = document.createElement('div');
+    row.className = 'ver';
+    row.innerHTML = '<div class="grow"><div class="when"></div><div class="meta"></div></div><button>Restore</button>';
+    row.querySelector('.when').textContent = fmtWhen(v.t);
+    row.querySelector('.meta').textContent = `${KIND_LABEL[v.kind] || v.kind} · ${(v.size / 1024 / 1024).toFixed(v.size > 1e6 ? 1 : 2)} MB`;
+    row.querySelector('button').onclick = () => { $('#dlgVersions').close(); restoreVersion(v); };
+    box.append(row);
+  }
+  $('#dlgVersions').showModal();
+}
+async function restoreVersion(v) {
+  hideNotice();
+  const bytes = new Uint8Array(await v.blob.arrayBuffer());
+  state.history.push(await currentBytes());
+  state.redo = [];
+  const ok = await loadBytes(bytes, { keepView: false, fresh: false });
+  if (ok) { setDirty(true); toast(`Restored version from ${fmtWhen(v.t)} — Save to keep it`); }
+}
+$('#verClose').onclick = () => $('#dlgVersions').close();
+$('#verClear').onclick = async () => {
+  if (!(await confirmDlg('Delete version history?', `All saved versions of “${state.name}” on this computer will be removed. The file itself isn’t affected.`, 'Delete'))) return;
+  await versions.clearVersions(state.name);
+  $('#dlgVersions').close();
+  toast('Version history deleted');
+};
+
+function showNotice(msg, actLabel, act) {
+  $('#noticeMsg').textContent = msg;
+  $('#noticeAct').textContent = actLabel;
+  $('#noticeAct').onclick = act;
+  $('#notice').hidden = false;
+}
+function hideNotice() { $('#notice').hidden = true; }
+$('#noticeClose').onclick = hideNotice;
 
 // ---------------------------------------------------------------- boot
 applyLayout(state.layout, false);
@@ -1405,4 +1815,4 @@ if ('serviceWorker' in navigator && location.protocol === 'https:' && !IN_FRAME)
   navigator.serviceWorker.register('./sw.js').catch(() => {});
 }
 // Expose for automated tests
-window.__leaf = { state, pdfViewer, eventBus, mutate, ops, loadBytes, save, setTool, currentBytes, markSelection, toggleSidebar, setSidebarMode };
+window.__leaf = { region, secure, versions, renderPageImage, toPdf, state, pdfViewer, eventBus, mutate, ops, loadBytes, save, setTool, currentBytes, markSelection, toggleSidebar, setSidebarMode };

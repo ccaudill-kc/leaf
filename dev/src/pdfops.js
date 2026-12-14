@@ -1,3 +1,7 @@
+import {
+  StandardFonts, pushGraphicsState, popGraphicsState, beginText, endText, setFontAndSize,
+  setTextRenderingMode, TextRenderingMode, setTextMatrix, setCharacterSqueeze, showText,
+} from 'pdf-lib';
 // Structural edits done with pdf-lib. Each function mutates a loaded PDFDocument.
 import { PDFDocument, PDFName, PDFString, PDFHexString, PDFNumber, degrees } from 'pdf-lib';
 
@@ -93,4 +97,117 @@ export function addTextMarkup(doc, pageIndex, kind, boxes, rgb, text) {
   annot.set(PDFName.of('CA'), PDFNumber.of(1));
   const ref = ctx.register(annot);
   page.node.addAnnot(ref);
+}
+
+// ------------------------------------------------------------------ phase 2
+
+
+const f2 = (n) => Number(n.toFixed(2));
+
+function annotBase(ctx, subtype, rect, rgb, width) {
+  return {
+    Type: 'Annot', Subtype: subtype, Rect: rect.map(f2), C: rgb, F: 4,
+    BS: { W: width, S: 'S' }, T: PDFString.of('Leaf'), M: PDFString.fromDate(new Date()),
+  };
+}
+
+/**
+ * shape: { kind: 'rect'|'oval'|'line'|'arrow', a: [x,y], b: [x,y] } in PDF user space.
+ */
+export function addShape(doc, pageIndex, shape, rgb, width) {
+  const page = doc.getPage(pageIndex);
+  const ctx = doc.context;
+  const [r, g, b] = rgb;
+  const w = width;
+  const head = [`${r} ${g} ${b} RG`, `${w} w`, '1 J 1 j'];
+  let dict, ops, rect;
+  if (shape.kind === 'rect' || shape.kind === 'oval') {
+    const x0 = Math.min(shape.a[0], shape.b[0]), x1 = Math.max(shape.a[0], shape.b[0]);
+    const y0 = Math.min(shape.a[1], shape.b[1]), y1 = Math.max(shape.a[1], shape.b[1]);
+    rect = [x0 - w, y0 - w, x1 + w, y1 + w];
+    if (shape.kind === 'rect') {
+      ops = [...head, `${f2(x0)} ${f2(y0)} ${f2(x1 - x0)} ${f2(y1 - y0)} re S`];
+      dict = annotBase(ctx, 'Square', rect, rgb, w);
+    } else {
+      const cx = (x0 + x1) / 2, cy = (y0 + y1) / 2, rx = (x1 - x0) / 2, ry = (y1 - y0) / 2, k = 0.5523;
+      const p = (x, y) => `${f2(x)} ${f2(y)}`;
+      ops = [...head,
+        `${p(cx + rx, cy)} m`,
+        `${p(cx + rx, cy + k * ry)} ${p(cx + k * rx, cy + ry)} ${p(cx, cy + ry)} c`,
+        `${p(cx - k * rx, cy + ry)} ${p(cx - rx, cy + k * ry)} ${p(cx - rx, cy)} c`,
+        `${p(cx - rx, cy - k * ry)} ${p(cx - k * rx, cy - ry)} ${p(cx, cy - ry)} c`,
+        `${p(cx + k * rx, cy - ry)} ${p(cx + rx, cy - k * ry)} ${p(cx + rx, cy)} c S`];
+      dict = annotBase(ctx, 'Circle', rect, rgb, w);
+    }
+  } else {
+    const [xa, ya] = shape.a, [xb, yb] = shape.b;
+    const len = Math.max(8, w * 4.5);
+    const pad = len + w;
+    rect = [Math.min(xa, xb) - pad, Math.min(ya, yb) - pad, Math.max(xa, xb) + pad, Math.max(ya, yb) + pad];
+    ops = [...head, `${f2(xa)} ${f2(ya)} m ${f2(xb)} ${f2(yb)} l S`];
+    if (shape.kind === 'arrow') {
+      const ang = Math.atan2(yb - ya, xb - xa), spread = 0.48;
+      const p1 = [xb - len * Math.cos(ang - spread), yb - len * Math.sin(ang - spread)];
+      const p2 = [xb - len * Math.cos(ang + spread), yb - len * Math.sin(ang + spread)];
+      ops.push(`${f2(p1[0])} ${f2(p1[1])} m ${f2(xb)} ${f2(yb)} l ${f2(p2[0])} ${f2(p2[1])} l S`);
+    }
+    dict = annotBase(ctx, 'Line', rect, rgb, w);
+    dict.L = [xa, ya, xb, yb].map(f2);
+    dict.LE = [PDFName.of('None'), PDFName.of(shape.kind === 'arrow' ? 'OpenArrow' : 'None')];
+  }
+  const ap = ctx.register(ctx.stream(ops.join('\n'), { Type: 'XObject', Subtype: 'Form', BBox: rect.map(f2), Resources: {} }));
+  const annot = ctx.obj(dict);
+  annot.set(PDFName.of('AP'), ctx.obj({ N: ap }));
+  page.node.addAnnot(ctx.register(annot));
+}
+
+/** rect: [x0,y0,x1,y1] in PDF user space. null resets to the full page. */
+export function cropPages(doc, indices, rect) {
+  for (const i of indices) {
+    const page = doc.getPage(i);
+    const mb = page.getMediaBox();
+    if (!rect) { page.setCropBox(mb.x, mb.y, mb.width, mb.height); continue; }
+    const x0 = Math.max(mb.x, Math.min(rect[0], rect[2])), x1 = Math.min(mb.x + mb.width, Math.max(rect[0], rect[2]));
+    const y0 = Math.max(mb.y, Math.min(rect[1], rect[3])), y1 = Math.min(mb.y + mb.height, Math.max(rect[1], rect[3]));
+    if (x1 - x0 < 10 || y1 - y0 < 10) continue;
+    page.setCropBox(x0, y0, x1 - x0, y1 - y0);
+  }
+}
+
+/**
+ * Add an invisible, selectable/searchable text layer to a page from OCR words.
+ * words: [{ text, x0, y0, x1, y1 }] in PDF user space (y0 = bottom).
+ */
+export async function addOcrText(doc, pageIndex, words) {
+  if (!words.length) return 0;
+  const page = doc.getPage(pageIndex);
+  doc.__ocrFont ||= await doc.embedFont(StandardFonts.Helvetica);
+  const font = doc.__ocrFont;
+  const key = page.node.newFontDictionary('LeafOCR', font.ref);
+  const ops = [pushGraphicsState(), beginText(), setTextRenderingMode(TextRenderingMode.Invisible)];
+  let n = 0;
+  for (const wd of words) {
+    // Helvetica can only encode WinAnsi characters; drop anything else.
+    let text = '';
+    for (const ch of wd.text) { try { font.encodeText(ch); text += ch; } catch { /* skip */ } }
+    text = text.trim();
+    if (!text) continue;
+    const h = Math.max(2, wd.y1 - wd.y0);
+    const size = h * 0.92;
+    const natural = font.widthOfTextAtSize(text, size);
+    if (!natural) continue;
+    const squeeze = Math.max(10, Math.min(400, ((wd.x1 - wd.x0) / natural) * 100));
+    ops.push(setFontAndSize(key, size), setCharacterSqueeze(squeeze), setTextMatrix(1, 0, 0, 1, wd.x0, wd.y0 + h * 0.2), showText(font.encodeText(text)));
+    n++;
+  }
+  ops.push(endText(), popGraphicsState());
+  // Isolate the page's existing graphics state so our text lands in page space.
+  page.node.normalize();
+  const ctx = doc.context;
+  const start = ctx.register(page.createContentStream(pushGraphicsState()));
+  const end = ctx.register(page.createContentStream(popGraphicsState()));
+  page.node.wrapContentStreams(start, end);
+  const cs = ctx.register(page.createContentStream(...ops));
+  page.node.addContentStream(cs);
+  return n;
 }

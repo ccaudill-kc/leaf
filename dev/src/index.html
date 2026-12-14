@@ -62,13 +62,18 @@
           <button data-act="open">Open…<kbd>Ctrl+O</kbd></button>
           <button data-act="save">Save<kbd>Ctrl+S</kbd></button>
           <button data-act="saveAs">Save As…<kbd>Ctrl+Shift+S</kbd></button>
+          <button data-act="versions">Revert To…</button>
           <hr>
-          <button data-act="insertFile">Insert Pages from File…</button>
+          <button data-act="exportImage">Export as Image…</button>
           <button data-act="extract">Export Selected Pages…</button>
+          <button data-act="insertFile">Insert Pages from File…</button>
+          <hr>
+          <button data-act="ocr">Recognize Text (OCR)…</button>
+          <button data-act="encrypt">Password &amp; Permissions…</button>
+          <button data-act="speak" id="miSpeak">Start Speaking<kbd>Ctrl+Shift+Space</kbd></button>
           <hr>
           <button data-act="bookmark">Add Bookmark<kbd>Ctrl+D</kbd></button>
           <button data-act="print">Print…<kbd>Ctrl+P</kbd></button>
-          <hr>
           <button data-act="shortcuts">Keyboard Shortcuts</button>
         </div>
       </div>
@@ -91,8 +96,20 @@
     <span class="sep"></span>
     <div class="mk-group">
       <button class="mk" data-tool="draw" title="Draw" data-icon="pen"></button>
+      <div class="menu-wrap">
+        <button class="mk chevron" id="btnShapes" title="Shapes" data-icon="rect"></button>
+        <div class="menu" id="menuShapes" role="menu">
+          <button data-shape="rect" class="check">Rectangle</button>
+          <button data-shape="oval" class="check">Oval</button>
+          <button data-shape="line" class="check">Line</button>
+          <button data-shape="arrow" class="check">Arrow</button>
+          <hr>
+          <div class="menu-hint">Hold Shift for squares, circles and straight angles</div>
+        </div>
+      </div>
       <button class="mk" data-tool="text" title="Text box" data-icon="text"></button>
       <button class="mk" data-tool="image" title="Insert image" data-icon="image"></button>
+      <button class="mk" data-tool="crop" title="Crop (drag a rectangle)" data-icon="crop"></button>
       <div class="menu-wrap">
         <button class="mk chevron" id="btnSign" title="Sign" data-icon="sign"></button>
         <div class="menu" id="menuSign" role="menu"></div>
@@ -164,6 +181,8 @@
     <button data-pg="rotL">Rotate Left</button>
     <button data-pg="rotR">Rotate Right</button>
     <hr>
+    <button data-pg="resetCrop">Reset Crop</button>
+    <hr>
     <button data-pg="insertBlank">Insert Blank Page After</button>
     <button data-pg="insertFile">Insert Pages from File…</button>
     <button data-pg="extract">Export Selected Pages…</button>
@@ -202,6 +221,70 @@
     <div class="dlg-actions"><span class="grow"></span><button id="cfCancel">Cancel</button><button class="primary" id="cfOk">OK</button></div>
   </dialog>
 
+  <dialog id="dlgExport">
+    <h2>Export as Image</h2>
+    <div class="form-grid">
+      <label>Format</label>
+      <div class="seg" id="exFormat"><button data-v="png" class="on">PNG</button><button data-v="jpeg">JPEG</button></div>
+      <label>Resolution</label>
+      <div class="seg" id="exDpi"><button data-v="72">72 dpi</button><button data-v="150" class="on">150 dpi</button><button data-v="300">300 dpi</button></div>
+      <label>Pages</label>
+      <div class="seg" id="exPages"><button data-v="current" class="on">Current</button><button data-v="selected">Selected</button><button data-v="all">All</button></div>
+    </div>
+    <p class="muted small" id="exNote"></p>
+    <div class="dlg-actions"><span class="grow"></span><button id="exCancel">Cancel</button><button class="primary" id="exOk">Export</button></div>
+  </dialog>
+
+  <dialog id="dlgEncrypt">
+    <h2>Password &amp; Permissions</h2>
+    <p class="muted" id="encStatus">Protection is applied when you save.</p>
+    <label class="check-row"><input type="checkbox" id="encOpen"> Require password to open document</label>
+    <div class="pw-pair" id="encOpenFields">
+      <input type="password" id="encUser" placeholder="Password" autocomplete="new-password">
+      <input type="password" id="encUser2" placeholder="Verify" autocomplete="new-password">
+    </div>
+    <label class="check-row"><input type="checkbox" id="encPerms"> Require password to change permissions</label>
+    <div id="encPermFields">
+      <div class="pw-pair">
+        <input type="password" id="encOwner" placeholder="Permissions password" autocomplete="new-password">
+        <input type="password" id="encOwner2" placeholder="Verify" autocomplete="new-password">
+      </div>
+      <div class="perm-list">
+        <label><input type="checkbox" id="pPrint" checked> Printing</label>
+        <label><input type="checkbox" id="pCopy" checked> Copying text and images</label>
+        <label><input type="checkbox" id="pEdit" checked> Inserting, deleting and rotating pages</label>
+        <label><input type="checkbox" id="pAnnot" checked> Adding annotations and filling forms</label>
+      </div>
+    </div>
+    <p class="err" id="encErr"></p>
+    <div class="dlg-actions"><button id="encRemove">Remove Protection</button><span class="grow"></span><button id="encCancel">Cancel</button><button class="primary" id="encOk">Apply</button></div>
+  </dialog>
+
+  <dialog id="dlgOcr">
+    <h2>Recognize Text</h2>
+    <p class="muted">Adds an invisible text layer to scanned pages so you can search, select, copy and highlight them. Runs on this computer.</p>
+    <div class="form-grid">
+      <label>Pages</label>
+      <div class="seg" id="ocrPages"><button data-v="current">Current</button><button data-v="selected">Selected</button><button data-v="all" class="on">All</button></div>
+    </div>
+    <label class="check-row"><input type="checkbox" id="ocrSkip" checked> Skip pages that already have text</label>
+    <div id="ocrProgress" hidden>
+      <div class="bar"><div id="ocrBar"></div></div>
+      <p class="muted small" id="ocrMsg"></p>
+    </div>
+    <div class="dlg-actions"><span class="grow"></span><button id="ocrCancel">Cancel</button><button class="primary" id="ocrOk">Recognize</button></div>
+  </dialog>
+
+  <dialog id="dlgVersions">
+    <h2>Revert To</h2>
+    <p class="muted">Versions of this document kept on this computer.</p>
+    <div id="verList"></div>
+    <div class="dlg-actions"><button id="verClear">Delete History</button><span class="grow"></span><button class="primary" id="verClose">Done</button></div>
+  </dialog>
+
+  <div id="notice" hidden><span id="noticeMsg"></span><button id="noticeAct"></button><button id="noticeClose" title="Dismiss">✕</button></div>
+  <div id="speakbar" hidden><span id="speakMsg">Speaking</span><button id="speakStop">Stop</button></div>
+
   <dialog id="dlgShortcuts">
     <h2>Keyboard Shortcuts</h2>
     <table class="keys">
@@ -211,6 +294,8 @@
       <tr><td>Markup toolbar</td><td>Ctrl+Shift+A</td></tr>
       <tr><td>Highlight / Underline / Strikethrough selection</td><td>Ctrl+Shift+H · U · X</td></tr>
       <tr><td>Toggle sidebar</td><td>Ctrl+Alt+S</td></tr>
+      <tr><td>Start / stop speaking</td><td>Ctrl+Shift+Space</td></tr>
+      <tr><td>Finish shape · remove shape</td><td>Enter · Delete</td></tr>
       <tr><td>Rotate left / right</td><td>Ctrl+L · Ctrl+R</td></tr>
       <tr><td>Bookmark page</td><td>Ctrl+D</td></tr>
       <tr><td>Undo / Redo</td><td>Ctrl+Z · Ctrl+Y</td></tr>

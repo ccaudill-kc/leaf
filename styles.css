@@ -356,3 +356,67 @@ table.keys td:last-child { text-align: right; color: var(--muted); padding-left:
 body.dragging-insert #viewerContainer { outline: 2px solid var(--accent-soft); outline-offset: -2px; }
 /* Preview-style: select an annotation and press Delete; color comes from the swatch menu */
 .annotationEditorLayer .editToolbar { display: none !important; }
+
+/* ===== Phase 2 ===== */
+.menu-hint { font-size: 11px; color: var(--muted); padding: 2px 10px 4px; max-width: 220px; white-space: normal; }
+.small { font-size: 12px; }
+.form-grid { display: grid; grid-template-columns: auto 1fr; gap: 10px 14px; align-items: center; margin: 6px 0 4px; }
+.form-grid label { color: var(--muted); }
+.form-grid .seg { margin: 0; justify-self: start; }
+.check-row { display: flex; gap: 8px; align-items: center; margin: 12px 0 8px; font-weight: 500; }
+.check-row input, .perm-list input { accent-color: var(--accent); width: 15px; height: 15px; }
+.pw-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-left: 23px; }
+.perm-list { display: grid; gap: 6px; margin: 10px 0 0 23px; }
+.perm-list label { display: flex; gap: 8px; align-items: center; }
+#encPermFields.off, #encOpenFields.off { opacity: .4; pointer-events: none; }
+.err { color: #d33; min-height: 1em; margin: 8px 0 0; font-size: 12px; }
+.bar { height: 6px; border-radius: 3px; background: var(--hover); overflow: hidden; margin-top: 14px; }
+#ocrBar { height: 100%; width: 0; background: var(--accent); transition: width .2s; }
+#verList { max-height: 320px; overflow: auto; margin: 0 -6px; }
+.ver { display: flex; align-items: center; gap: 10px; padding: 8px 6px; border-radius: 8px; }
+.ver:hover { background: var(--hover); }
+.ver .when { font-weight: 600; }
+.ver .meta { color: var(--muted); font-size: 12px; }
+.ver .grow { flex: 1; }
+.ver button { height: 26px; padding: 0 12px; }
+
+/* Shapes & crop overlay */
+body.tool-shape .textLayer, body.tool-crop .textLayer,
+body.tool-shape .annotationLayer, body.tool-crop .annotationLayer { pointer-events: none !important; }
+body.tool-shape .page, body.tool-crop .page { cursor: crosshair; }
+.leaf-region { position: absolute; inset: 0; z-index: 30; pointer-events: none; }
+.leaf-region-svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
+.leaf-region-svg > * { pointer-events: stroke; cursor: move; }
+.leaf-region-svg .hit { pointer-events: stroke; }
+.leaf-region.shape .leaf-region-svg rect, .leaf-region.shape .leaf-region-svg ellipse { pointer-events: visible; }
+.leaf-handle {
+  position: absolute; width: 10px; height: 10px; margin: -5px 0 0 -5px; border-radius: 50%;
+  background: #fff; border: 1.5px solid #0a84ff; box-shadow: 0 1px 3px rgba(0,0,0,.25);
+  pointer-events: auto; cursor: nwse-resize;
+}
+.leaf-handle.h-c, .leaf-handle.h-d { cursor: nesw-resize; }
+.leaf-region.crop::before {
+  content: ""; position: absolute; left: var(--x0); top: var(--y0); right: var(--x1); bottom: var(--y1);
+  box-shadow: 0 0 0 4000px rgba(0,0,0,.38); pointer-events: none;
+}
+.leaf-region.crop { overflow: hidden; }
+.leaf-region.crop .leaf-region-svg rect { pointer-events: visible; }
+.leaf-cropbar {
+  position: absolute; right: calc(var(--x1) + 4px); top: calc(100% - var(--y1) + 8px);
+  display: flex; gap: 6px; pointer-events: auto; padding: 4px;
+  background: var(--menu); border-radius: 9px; box-shadow: var(--menu-shadow);
+}
+.leaf-cropbar button { height: 28px; padding: 0 14px; border-radius: 6px; border: 0; background: var(--hover); }
+.leaf-cropbar button.primary { background: var(--accent); color: var(--accent-ink); }
+
+/* Notice + speaking bars */
+#notice, #speakbar {
+  position: fixed; left: 50%; top: 58px; transform: translateX(-50%); z-index: 60;
+  display: flex; align-items: center; gap: 10px; padding: 7px 8px 7px 14px;
+  background: var(--menu); backdrop-filter: blur(24px); border-radius: 10px; box-shadow: var(--menu-shadow);
+  animation: pop .15s ease-out;
+}
+#speakbar { top: auto; bottom: 22px; }
+#notice button, #speakbar button { height: 26px; padding: 0 12px; border: 0; border-radius: 6px; background: var(--hover); }
+#noticeAct { background: var(--accent) !important; color: var(--accent-ink); font-weight: 600; }
+#noticeClose { padding: 0 8px !important; background: transparent !important; color: var(--muted); }
