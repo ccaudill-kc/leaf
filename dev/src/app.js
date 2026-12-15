@@ -399,7 +399,7 @@ window.addEventListener('beforeunload', (e) => {
   if (state.dirty) { e.preventDefault(); e.returnValue = ''; }
 });
 
-function setDirty(v) { state.dirty = v; setTitle(); }
+function setDirty(v) { state.dirty = v; setTitle(); $('#btnSave').classList.toggle('dirty', !!v); }
 function setTitle() {
   const base = state.name.replace(/\.pdf$/i, '');
   $('#docTitle').innerHTML = '';
@@ -1455,6 +1455,7 @@ function syncSwatch() {
 })();
 
 $('#btnSidebar').onclick = () => toggleSidebar();
+$('#btnSave').onclick = (e) => save({ as: e.shiftKey });
 $('#btnZoomIn').onclick = () => zoom(1);
 $('#btnZoomOut').onclick = () => zoom(-1);
 $('#btnRotate').onclick = () => rotate(-90);

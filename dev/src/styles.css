@@ -420,3 +420,14 @@ body.tool-shape .page, body.tool-crop .page { cursor: crosshair; }
 #notice button, #speakbar button { height: 26px; padding: 0 12px; border: 0; border-radius: 6px; background: var(--hover); }
 #noticeAct { background: var(--accent) !important; color: var(--accent-ink); font-weight: 600; }
 #noticeClose { padding: 0 8px !important; background: transparent !important; color: var(--muted); }
+
+/* Save button (uses the Leaf PDF file icon) */
+.save-btn { position: relative; }
+.save-btn img { width: 20px; height: 20px; display: block; filter: drop-shadow(0 .5px .5px rgba(0,0,0,.15)); }
+.save-btn .save-dot {
+  position: absolute; bottom: 4px; right: 4px; width: 8px; height: 8px; border-radius: 50%;
+  background: var(--accent); box-shadow: 0 0 0 1.5px var(--chrome); opacity: 0; transform: scale(.4);
+  transition: opacity .15s, transform .15s;
+}
+.save-btn.dirty .save-dot { opacity: 1; transform: none; }
+body.no-doc #btnSave { opacity: .35; pointer-events: none; }
