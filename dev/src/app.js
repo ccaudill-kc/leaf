@@ -306,7 +306,8 @@ async function docBytes() {
 
 async function collectFormValues(doc) {
   const st = doc.annotationStorage;
-  const keys = [...st.serializable.map.keys()].filter((k) => /^\d+R\d*$/.test(k));
+  const map = st.serializable?.map;
+  const keys = map ? [...map.keys()].filter((k) => /^\d+R\d*$/.test(k)) : [];
   const out = [];
   if (!keys.length) return out;
   const want = new Set(keys);
